@@ -1,0 +1,11 @@
+data.csv
+fig-full.pdf
+fig-zoom.pdf
+dev/*_out.txt
+dev/*.csv
+__pycache__/
+*.pyc
+.DS_Store
+.quarto/
+*_files/
+*.log

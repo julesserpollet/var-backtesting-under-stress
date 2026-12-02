@@ -1,0 +1,626 @@
+---
+title: "Risk Models under Stress: Market Crashes versus Oil Shocks"
+author: "FM442, Assignment 2"
+format:
+  pdf:
+    papersize: a4
+    fontsize: 12pt
+    geometry:
+      - margin=2.7cm
+      - headheight=15pt
+    mainfont: "TeX Gyre Termes"
+    fig-pos: "tbp"
+    include-in-header:
+      text: |
+        \usepackage{scrlayer-scrpage}
+        \usepackage{booktabs}
+        \usepackage{colortbl}
+        \usepackage[most]{tcolorbox}
+        \renewcommand{\topfraction}{0.9}
+        \renewcommand{\bottomfraction}{0.6}
+        \renewcommand{\textfraction}{0.07}
+        \renewcommand{\floatpagefraction}{0.85}
+        \setcounter{topnumber}{3}
+        \newcounter{notepart}
+        \newcommand{\notepart}[2][]{#1\refstepcounter{notepart}\textbf{\thenotepart. #2.}}
+        \newcommand{\partgap}{\vspace{10pt}}
+        \makeatletter
+        \renewcommand{\maketitle}{\begin{center}
+          {\large\bfseries\@title}\end{center}\vspace{8pt}}
+        \clearpairofpagestyles
+        \ohead{\@author}
+        \cfoot{\pagemark}
+        \makeatother
+        \pagestyle{scrheadings}
+        \setkomafont{pageheadfoot}{\normalfont\normalsize}
+        \setlength{\emergencystretch}{3em}
+        \setlength{\tabcolsep}{4pt}
+        \renewcommand{\arraystretch}{0.95}
+        \setlength{\parskip}{5pt}
+        \setlength{\intextsep}{8pt}
+        \setlength{\textfloatsep}{12pt plus 2pt minus 2pt}
+        \AtBeginDocument{\captionsetup{skip=3pt,labelfont=bf}\hypersetup{hidelinks}}
+execute:
+  echo: false
+  warning: false
+---
+
+```{python}
+# Libraries used in the seminars (Weeks 1, 6, 8 and 10), and nothing else
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+from arch import arch_model
+from eodhd import APIClient
+
+# ---- Settings, all fixed before any backtest result was seen ------------------
+ASSETS = {"DAL": "DAL.US", "XOM": "XOM.US"}   # name -> EODHD symbol, as in Assignment 1
+A1_END = "2026-09-30"                          # end of the Assignment 1 sample
+END_DATE = "2026-11-30"                        # extended so that the Iran war has an "after" period
+CSV_FILE = "data.csv"
+TOKEN = "YOUR_TOKEN"                           # EODHD access key, needed only to rebuild data.csv
+WEIGHTS = {"DAL": 0.10, "XOM": 0.90}           # the 10/90 portfolio recommended in Assignment 1
+ANN = 250                                      # trading days per year (lecture slides)
+P_LEVELS = (0.01, 0.05)                        # VaR probability levels p
+W_E = 500                                      # estimation window (Chapter 8 slides; GARCH needs 500 or more)
+W_E_HS_SENS = (300, 1000)                      # HS windows compared in the Chapter 8 slides
+W_E_GFC = 300                                  # GFC side test: the slides' minimum for HS at 1% (HS and EWMA only)
+LAMBDA = 0.94                                  # EWMA decay (RiskMetrics; Seminar 10)
+EWMA_INIT = 30                                 # EWMA starts from the mean squared return of the first 30 days
+GARCH_REFIT = 1                                # GARCH re-estimated before every forecast
+GARCH_REFIT_SENS = 20                          # sensitivity: re-estimated every 20 days (Seminar 10)
+PERIOD_DAYS = 250                              # length of the "before" and "after" periods
+ONSET_DAYS = 10                                # the first 10 trading days of an episode
+SIG = 0.05                                     # significance level
+CORR_WIN = 60                                  # short window for the correlation monitor (Assignment 1)
+NORMAL_KURTOSIS = 3
+
+# Assignment 1 stress windows: start (event date), end, type
+EPISODES = {
+    "GFC": ("2008-09-15", "2009-03-31", "market-wide"),        # Lehman Brothers files for Chapter 11
+    "Covid-19": ("2020-02-19", "2020-04-30", "market-wide"),   # S&P 500 closes at its pre-crash record
+    "Ukraine": ("2022-02-24", "2022-06-30", "oil-specific"),   # Russia invades Ukraine
+    "Iran war": ("2026-02-28", "2026-06-30", "oil-specific"),  # US and Israeli strikes on Iran begin
+}
+EVENT_NAME = {"GFC": "the failure of Lehman Brothers", "Covid-19": "the pre-Covid peak of the S&P 500",
+              "Ukraine": "the Russian invasion of Ukraine", "Iran war": "the first US and Israeli strikes on Iran"}
+PERIODS = ("before", "during", "after")
+METHODS = ("HS", "EWMA", "GARCH")
+
+# References: (author, year, title, outlet)
+REFERENCES = [
+    ("Christoffersen, P. F.", 1998, "Evaluating interval forecasts", "*International Economic Review* 39(4): 841–862"),
+    ("Daníelsson, J.", 2011, "Financial Risk Forecasting", "Wiley"),
+    ("Kupiec, P. H.", 1995, "Techniques for verifying the accuracy of risk measurement models", "*Journal of Derivatives* 3(2): 73–84"),
+    ("J.P. Morgan/Reuters", 1996, "RiskMetrics – Technical Document", "4th edition, New York"),
+    ("Congressional Research Service", 2026, "U.S. Conflict with Iran", "report R48887"),
+]
+```
+
+```{python}
+# ---- Data: load data.csv, or download it from EODHD if it is missing ----------
+def download_prices():
+    """Adjusted closes of both stocks on the union of their dates (as in Assignment 1)."""
+    if TOKEN == "YOUR_TOKEN":
+        raise RuntimeError("data.csv is missing: put your EODHD token in TOKEN to download it.")
+    api = APIClient(TOKEN)
+    columns = {}
+    for name, symbol in ASSETS.items():
+        raw = api.get_eod_historical_stock_market_data(symbol=symbol, period="d", to_date=END_DATE, order="a")
+        if not raw:
+            raise RuntimeError(f"EODHD returned no data for {symbol}; check token, symbol and network.")
+        frame = pd.DataFrame(raw)
+        frame["date"] = pd.to_datetime(frame["date"])
+        columns[name] = frame.set_index("date")["adjusted_close"]
+    return pd.concat(columns, axis=1).sort_index()
+
+try:
+    merged = pd.read_csv(CSV_FILE, parse_dates=["date"], index_col="date")
+except FileNotFoundError:
+    merged = download_prices()
+    merged.to_csv(CSV_FILE, index_label="date")
+
+prices = merged.loc[:END_DATE, list(ASSETS)].dropna()      # common trading dates
+y = np.log(prices).diff().iloc[1:]                         # log returns y_t
+R = np.exp(y) - 1                                          # simple returns R_t
+w = pd.Series(WEIGHTS)[list(ASSETS)].to_numpy()
+R_pi = pd.Series(R.to_numpy() @ w, index=R.index)          # R_{t,pi} = w'R_t (simple returns add up, log returns do not)
+dates = R_pi.index
+T = len(R_pi)
+```
+
+```{python}
+# ---- VaR forecasts: the forecast for day t uses returns up to t - 1 only -------
+def hs_var(r, p, w_e):
+    """HS: minus the k-th smallest of the previous w_e returns, k = ceil(w_e p) ("lower" quantile)."""
+    var = np.full(len(r), np.nan)
+    for t in range(w_e, len(r)):
+        var[t] = -np.quantile(r[t - w_e:t], p, method="lower")
+    return var
+
+def ewma_variance(r, lam=LAMBDA, init=EWMA_INIT):
+    """sigma^2_t = lam sigma^2_{t-1} + (1 - lam) r^2_{t-1}, started at day init (Seminar 10)."""
+    sigma2 = np.full(len(r), np.nan)
+    sigma2[init] = np.mean(r[:init] ** 2)
+    for t in range(init + 1, len(r)):
+        sigma2[t] = lam * sigma2[t - 1] + (1 - lam) * r[t - 1] ** 2
+    return sigma2
+
+def garch_fit(window):
+    """Normal GARCH(1,1) with zero mean, fitted on percentage returns as in the seminars."""
+    model = arch_model(100 * window, mean="Zero", vol="GARCH", p=1, q=1, dist="normal", rescale=False)
+    res = model.fit(disp="off")
+    params = (res.params["omega"] / 100**2, res.params["alpha[1]"], res.params["beta[1]"])
+    next_var = res.forecast(horizon=1, reindex=False).variance.iloc[-1, 0] / 100**2
+    return params, next_var, res.convergence_flag == 0
+
+def garch_variance(r, w_e=W_E, refit=GARCH_REFIT):
+    """GARCH re-estimated every `refit` days on the last w_e returns, variance recursion in between.
+    A fit that does not converge keeps the previous parameters and is counted."""
+    sigma2 = np.full(len(r), np.nan)
+    params, n_fit, n_fail = None, 0, 0
+    for t in range(w_e, len(r)):
+        if (t - w_e) % refit == 0:
+            new_params, next_var, ok = garch_fit(r[t - w_e:t])
+            n_fit += 1
+            n_fail += 0 if ok else 1
+            if ok or params is None:
+                params, sigma2[t] = new_params, next_var
+                continue
+        omega, alpha, beta = params
+        sigma2[t] = omega + alpha * r[t - 1] ** 2 + beta * sigma2[t - 1]
+    return sigma2, n_fit, n_fail
+
+def normal_var(sigma2, p):
+    """VaR_t(p) = -sigma_t Phi^{-1}(p) on a position worth 1."""
+    return -stats.norm.ppf(p) * np.sqrt(sigma2)
+
+def forecasts(r, w_e=W_E, with_garch=True, refit=GARCH_REFIT):
+    """VaR by (method, p), each starting on the same day t = w_e."""
+    variances = {"EWMA": ewma_variance(r)}
+    fits = (0, 0)
+    if with_garch:
+        s2, n_fit, n_fail = garch_variance(r, w_e, refit)
+        variances["GARCH"], fits = s2, (n_fit, n_fail)
+    out = {}
+    for p in P_LEVELS:
+        out[("HS", p)] = hs_var(r, p, w_e)
+        for name, s2 in variances.items():
+            var = normal_var(s2, p)
+            var[:w_e] = np.nan
+            out[(name, p)] = var
+    return out, fits
+```
+
+```{python}
+# ---- Backtests (Chapter 8 slides) ----------------------------------------------
+def xlogy(a, b):
+    """a log b, with 0 log 0 = 0."""
+    return 0.0 if a == 0 else a * np.log(b)
+
+def kupiec(eta, p):
+    """Unconditional coverage: LR = 2 log[(1-p_hat)^u0 p_hat^u1 / ((1-p)^u0 p^u1)] ~ chi2(1)."""
+    n, u1 = len(eta), int(eta.sum())
+    p_hat = u1 / n
+    lr = 2 * (xlogy(n - u1, 1 - p_hat) + xlogy(u1, p_hat) - xlogy(n - u1, 1 - p) - xlogy(u1, p))
+    return stats.chi2.sf(lr, 1)
+
+def christoffersen(eta):
+    """Independence: LR = 2 (l_U - l_R) ~ chi2(1) from the transition counts u_ij; NaN when undefined."""
+    prev, curr = eta[:-1], eta[1:]
+    u00, u01 = int(np.sum(~prev & ~curr)), int(np.sum(~prev & curr))
+    u10, u11 = int(np.sum(prev & ~curr)), int(np.sum(prev & curr))
+    if u01 + u11 == 0 or u10 + u11 == 0:
+        return np.nan
+    pi01, pi11, pi2 = u01 / (u00 + u01), u11 / (u10 + u11), (u01 + u11) / (u00 + u01 + u10 + u11)
+    l_u = xlogy(u00, 1 - pi01) + xlogy(u01, pi01) + xlogy(u10, 1 - pi11) + xlogy(u11, pi11)
+    l_r = xlogy(u00 + u10, 1 - pi2) + xlogy(u01 + u11, pi2)
+    return stats.chi2.sf(2 * (l_u - l_r), 1)
+
+def binom_tail(u1, n, p):
+    """Exact binomial probability of a count at least as far from pn as u1, in the direction observed."""
+    return stats.binom.sf(u1 - 1, n, p) if u1 >= p * n else stats.binom.cdf(u1, n, p)
+
+def backtest(r, var, p, mask):
+    """Violation statistics over the days in mask that have a forecast."""
+    keep = mask & ~np.isnan(var)
+    r_k, var_k = r[keep], var[keep]
+    eta = r_k < -var_k                                    # eta_t = 1 when R_t < -VaR_t(p)
+    n, u = len(eta), int(eta.sum())
+    if n == 0:
+        return {"W_T": 0}
+    return {"W_T": n, "u": u, "exp": p * n, "VR": u / (p * n),
+            "p_uc": kupiec(eta, p), "p_ind": christoffersen(eta), "p_bin": binom_tail(u, n, p),
+            "excess": np.mean(-r_k[eta] - var_k[eta]) if u else np.nan,   # mean loss beyond VaR on violation days
+            "avg_var": np.mean(var_k)}                                    # average VaR: the cost of protection
+
+# ---- Episode periods over the return dates ---------------------------------------
+pos = np.arange(T)
+masks = {}
+for name, (start, end, _) in EPISODES.items():
+    i0 = int(np.searchsorted(dates, pd.Timestamp(start)))                # first day in the window
+    i1 = int(np.searchsorted(dates, pd.Timestamp(end), side="right"))    # first day after it
+    masks[(name, "before")] = (pos >= i0 - PERIOD_DAYS) & (pos < i0)
+    masks[(name, "during")] = (pos >= i0) & (pos < i1)
+    masks[(name, "after")] = (pos >= i1) & (pos < i1 + PERIOD_DAYS)
+    masks[(name, "onset")] = (pos >= i0) & (pos < min(i0 + ONSET_DAYS, i1))
+masks[("Full", "all")] = np.ones(T, dtype=bool)
+calm = ~np.logical_or.reduce([masks[(e, "during")] for e in EPISODES])
+
+def table(r, fc, methods):
+    """Backtest of every method and p in every period: {(episode, period, method, p): stats}."""
+    return {(e, per, m, p): backtest(r, fc[(m, p)], p, mk)
+            for (e, per), mk in masks.items() for m in methods for p in P_LEVELS}
+```
+
+```{python}
+# ---- Run the backtests -------------------------------------------------------------
+r = R_pi.to_numpy()
+fc, garch_fits = forecasts(r)                                         # main: 10/90 portfolio, W_E = 500
+for p in P_LEVELS:                                                    # larger of HS and GARCH (Recommendation)
+    fc[("Max", p)] = np.fmax(fc[("HS", p)], fc[("GARCH", p)])
+bt = table(r, fc, METHODS + ("Max",))
+
+hs_sens = {w_e: table(r, forecasts(r, w_e, with_garch=False)[0], ("HS",)) for w_e in W_E_HS_SENS}
+bt_gfc = table(r, forecasts(r, W_E_GFC, with_garch=False)[0], ("HS", "EWMA"))
+fc_g20, _ = forecasts(r, refit=GARCH_REFIT_SENS)
+bt_g20 = table(r, fc_g20, ("GARCH",))
+r_dal = R["DAL"].to_numpy()
+fc_dal, dal_fits = forecasts(r_dal)
+fc_dal[("Max", 0.01)] = np.fmax(fc_dal[("HS", 0.01)], fc_dal[("GARCH", 0.01)])
+bt_dal = table(r_dal, fc_dal, METHODS)
+
+calm_rate = {p: np.mean((r < -fc[("HS", p)])[calm & ~np.isnan(fc[("HS", p)])]) for p in P_LEVELS}
+onset = {m: int(np.sum((r < -fc[(m, 0.01)])[masks[("Covid-19", "onset")]])) for m in METHODS}
+
+def ann_vol(x):
+    return np.sqrt(ANN) * np.std(x, ddof=1)
+
+vol = {(e, per): ann_vol(r[masks[(e, per)]]) for e in EPISODES for per in PERIODS}
+vol_ratio = {e: vol[(e, "during")] / vol[(e, "before")] for e in EPISODES}
+corr = {(e, per): np.corrcoef(y["DAL"][masks[(e, per)]], y["XOM"][masks[(e, per)]])[0, 1]
+        for e in EPISODES for per in PERIODS + ("onset",)}
+
+# Descriptive statistics of simple returns (lecture estimators: sigma with T - 1, raw kurtosis)
+def describe(x):
+    z = (x - x.mean()) / x.std(ddof=1)
+    return {"mean": ANN * x.mean(), "vol": ann_vol(x), "skew": np.mean(z ** 3), "kurt": np.mean(z ** 4),
+            "min": x.min(), "max": x.max()}
+
+desc = {"DAL": describe(R["DAL"].to_numpy()), "XOM": describe(R["XOM"].to_numpy()), "10/90": describe(r)}
+
+# Assignment 1 consistency: the episode correlations on the Assignment 1 sample, and the old "after" length
+y_a1 = y.loc[:A1_END]
+corr_a1 = {e: np.corrcoef(y_a1["DAL"].loc[s:f], y_a1["XOM"].loc[s:f])[0, 1] for e, (s, f, _) in EPISODES.items()}
+iran_after_a1 = int(((dates > pd.Timestamp(EPISODES["Iran war"][1])) & (dates <= pd.Timestamp(A1_END))).sum())
+```
+
+```{python}
+# ---- Formatting helpers (one style throughout) -------------------------------------
+MINUS = "−"
+P_FLOOR = 0.001
+
+def num(x, d=2):
+    return f"{x:.{d}f}".replace("-", MINUS)
+
+def pct(x, d=1):
+    return num(100 * x, d)
+
+def pval(p):
+    return "–" if np.isnan(p) else (f"<{P_FLOOR}" if p < P_FLOOR else num(p, 3))
+
+def day(d):
+    d = pd.Timestamp(d)
+    return f"{d.day} {d:%b %Y}"
+
+def cnt(x):
+    return f"{x:,}"
+
+class Results(dict):
+    """dict with attribute access, so that the text can say v.cov.hs1"""
+    __getattr__ = dict.__getitem__
+
+def res(d):
+    return Results({k: res(x) if isinstance(x, dict) else x for k, x in d.items()})
+
+def b(e, per, m, p, key, src=None):
+    return (src or bt)[(e, per, m, p)][key]
+
+EP_KEY = {"GFC": "gfc", "Covid-19": "covid", "Ukraine": "ukraine", "Iran war": "iran"}
+
+def period_numbers(e, per):
+    """Counts (u), expected counts, binomial probabilities, average VaR and excess loss of one period, formatted."""
+    n = b(e, per, "HS", 0.01, "W_T")
+    if n == 0:
+        return {"n": 0}
+    out = {"n": n}
+    for p in P_LEVELS:
+        tag = int(100 * p)
+        out[f"exp{tag}"] = num(b(e, per, "HS", p, "exp"), 1)
+        for m in METHODS + ("Max",):
+            out[f"{m.lower()}{tag}"] = b(e, per, m, p, "u")
+            out[f"pb_{m.lower()}{tag}"] = pval(b(e, per, m, p, "p_bin"))
+    for m in METHODS:
+        out[f"avg_{m.lower()}"] = pct(b(e, per, m, 0.01, "avg_var"))
+        if b(e, per, m, 0.01, "u"):
+            out[f"exc_{m.lower()}"] = pct(b(e, per, m, 0.01, "excess"), 2)
+    return out
+
+HALF = W_E + (T - W_E) // 2                            # the testing window split into two halves
+
+def vr_half(m, h):
+    """Violation ratio at 1% in the first (h = 0) or second (h = 1) half of the testing window."""
+    return backtest(r, fc[(m, 0.01)], 0.01, (pos < HALF) if h == 0 else (pos >= HALF))["VR"]
+
+oil = [e for e, spec in EPISODES.items() if spec[2] == "oil-specific"]
+mkt = [e for e, spec in EPISODES.items() if spec[2] == "market-wide"]
+oil_1 = [b(e, "during", m, 0.01, "u") for e in oil for m in METHODS]
+max_hs_cost = b("Full", "all", "Max", 0.01, "avg_var") / b("Full", "all", "HS", 0.01, "avg_var") - 1
+half_life = np.log(0.5) / np.log(LAMBDA)
+onset_pair = [b("Covid-19", "during", m, 0.01, "u") for m in ("EWMA", "GARCH")]
+
+v = res(dict(
+    first=day(prices.index[0]), last=day(prices.index[-1]), T=cnt(T), a1_end=day(A1_END),
+    iran_after=b("Iran war", "after", "HS", 0.01, "W_T"), iran_after_a1=iran_after_a1,
+    rho_a1=", ".join(f"{e} {num(c)}" for e, c in corr_a1.items()),
+    kurt_pi=num(desc["10/90"]["kurt"], 1), vol_pi=pct(desc["10/90"]["vol"]), vol_xom=pct(desc["XOM"]["vol"]),
+    vol_dal=pct(desc["DAL"]["vol"]), normal_kurt=NORMAL_KURTOSIS,
+    W_E=cnt(W_E), W_T=cnt(b("Full", "all", "HS", 0.01, "W_T")), test_start=day(dates[W_E]),
+    w_gfc=W_E_GFC, w_lo=cnt(W_E_HS_SENS[0]), w_hi=cnt(W_E_HS_SENS[1]),
+    lam=LAMBDA, init=EWMA_INIT, half=f"{half_life:.0f}", refit=GARCH_REFIT_SENS,
+    n_fits=cnt(garch_fits[0] + dal_fits[0]), n_fail=garch_fits[1] + dal_fits[1],
+    period=PERIOD_DAYS, onset_days=ONSET_DAYS, sig=f"{100 * SIG:.0f}",
+    exp_short=num(0.01 * masks[("Covid-19", "during")].sum(), 1), n_short=int(masks[("Covid-19", "during")].sum()),
+    k_main=int(np.ceil(round(W_E * 0.01, 9))),
+    # full sample
+    full={f"{m.lower()}{int(100 * p)}": {k: (cnt(x) if k == "u" else num(x, 1) if k in ("exp",) else
+                                            num(x) if k == "VR" else pval(x) if k.startswith("p_") else pct(x, 2))
+                                        for k, x in bt[("Full", "all", m, p)].items() if k != "W_T"}
+          for m in METHODS + ("Max",) for p in P_LEVELS},
+    calm1=pct(calm_rate[0.01], 2), calm5=pct(calm_rate[0.05], 2),
+    g20_1=b("Full", "all", "GARCH", 0.01, "u", bt_g20),
+    # episodes
+    ep={EP_KEY[e]: {per: period_numbers(e, per) for per in PERIODS}
+        | {"ratio": num(vol_ratio[e], 1), "rho": num(corr[(e, "during")]), "rho_onset": num(corr[(e, "onset")]),
+           "vol_before": pct(vol[(e, "before")], 0), "vol_during": pct(vol[(e, "during")], 0)}
+        for e in EPISODES},
+    onset_hs=onset["HS"], onset_garch=onset["GARCH"],
+    oil_lo=min(oil_1), oil_hi=max(oil_1),
+    oil_ratio_max=num(max(vol_ratio[e] for e in oil), 1),
+    gfc300={f"{m.lower()}{int(100 * p)}": b("GFC", "during", m, p, "u", bt_gfc) for m in ("HS", "EWMA") for p in P_LEVELS}
+           | {f"exp{int(100 * p)}": num(b("GFC", "during", "HS", p, "exp", bt_gfc), 1) for p in P_LEVELS}
+           | {"pb_hs5": pval(b("GFC", "during", "HS", 0.05, "p_bin", bt_gfc))},
+    sens_cov={w_e: hs_sens[w_e][("Covid-19", "during", "HS", 0.01)]["u"] for w_e in W_E_HS_SENS},
+    sens_gfc_after_300=hs_sens[300][("GFC", "after", "HS", 0.01)]["u"],
+    sens_ukr_before_1000=hs_sens[1000][("Ukraine", "before", "HS", 0.01)]["u"],
+    sens_cov_after_1000_5=hs_sens[1000][("Covid-19", "after", "HS", 0.05)]["u"],
+    exp_cov_after_5=num(hs_sens[1000][("Covid-19", "after", "HS", 0.05)]["exp"], 1),
+    dal={"cov_hs1": b("Covid-19", "during", "HS", 0.01, "u", bt_dal), "cov_garch1": b("Covid-19", "during", "GARCH", 0.01, "u", bt_dal),
+         "gfc_hs1": b("GFC", "after", "HS", 0.01, "u", bt_dal), "ukr_hs1": b("Ukraine", "before", "HS", 0.01, "u", bt_dal)},
+    max_cost=f"{100 * max_hs_cost:.0f}",
+    max_half=[num(vr_half("Max", h)) for h in (0, 1)], hs_half=[num(vr_half("HS", h)) for h in (0, 1)],
+    max_dal=num(backtest(r_dal, fc_dal[("Max", 0.01)], 0.01, masks[("Full", "all")])["VR"]),
+    max_vs_garch=f"{100 * (b('Full', 'all', 'Max', 0.01, 'avg_var') / b('Full', 'all', 'GARCH', 0.01, 'avg_var') - 1):.0f}",
+    corr_win=CORR_WIN,
+    ev_dates=", ".join(f"{EVENT_NAME[e]} ({day(s)})" for e, (s, _, _) in list(EPISODES.items())[:-1])
+             + f" and {EVENT_NAME['Iran war']} ({day(EPISODES['Iran war'][0])}",
+    cov_eg=(f"{onset_pair[0]} times each" if onset_pair[0] == onset_pair[1] else f"{onset_pair[0]} and {onset_pair[1]} times"),
+))
+```
+
+```{python}
+# ---- Figure style (as in Assignment 1): colour-blind-safe palette ------------------
+COLOURS = {"HS": "#D55E00", "EWMA": "#009E73", "GARCH": "#0072B2", "Max": "black"}   # Okabe-Ito
+plt.rcParams.update({
+    "font.size": 8, "axes.titlesize": 8, "axes.labelsize": 8,
+    "xtick.labelsize": 8, "ytick.labelsize": 8, "legend.fontsize": 8,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.grid": True, "grid.alpha": 0.25, "grid.linewidth": 0.5, "lines.linewidth": 0.9,
+})
+
+FIG_P = 0.01                                      # the figures show the 1% VaR
+FIG_W = 6.14                                      # figure width in inches = text width (A4 minus two 2.7 cm margins)
+ZOOM_BEFORE = 60                                  # Figure 2 starts this many trading days before each episode
+
+def note_block(note):
+    """The details under a figure or table: a full-width justified paragraph headed Note."""
+    return rf"\par\vspace{{3pt}}\noindent\parbox{{\linewidth}}{{\setlength{{\parindent}}{{0pt}}\textit{{Note:}} {note}}}"
+
+def show_figure(fig, name, title, note, place="tbp"):
+    """Save the figure and insert it as raw LaTeX: a one-line title as the caption, the details as a note
+    below it; every number in both is built in code. place="H" pins it where it is in the text."""
+    fig.savefig(f"{name}.pdf")
+    plt.close(fig)
+    print("\n".join(["```{=latex}", rf"\begin{{figure}}[{place}]\centering",
+                     rf"\includegraphics[width=\linewidth]{{{name}.pdf}}",
+                     rf"\caption{{{title}}}\label{{{name}}}", note_block(note), r"\end{figure}", "```"]))
+
+def latex_table(header, rows, align, caption, label, top=None, place="tbp", stretch=None, colsep=None, note=None):
+    """booktabs table printed as raw LaTeX; top is an optional row of grouped headers, a row given as a
+    string is printed as it is (e.g. extra space), and stretch sets the row height of this table only."""
+    lines = ["```{=latex}", rf"\begin{{table}}[{place}]\centering", rf"\caption{{{caption}}}\label{{{label}}}"]
+    if stretch:
+        lines += [rf"\renewcommand{{\arraystretch}}{{{stretch}}}"]
+    if colsep:
+        lines += [rf"\setlength{{\tabcolsep}}{{{colsep}}}"]
+    lines += [rf"\begin{{tabular}}{{{align}}}", r"\toprule"]
+    if top:
+        lines += [top]
+    lines += [" & ".join(header) + r" \\", r"\midrule"]
+    lines += [row if isinstance(row, str) else " & ".join(row) + r" \\" for row in rows]
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    if note:
+        lines += [note_block(note)]
+    lines += [r"\end{table}", "```"]
+    print("\n".join(lines))
+```
+
+`\notepart{Summary}`{=latex} *Did the risk models protect the 10/90 Delta/Exxon portfolio I recommended in Assignment 1, and do they fail differently in market-wide crises and in oil shocks?*
+
+`\vspace{3pt}`{=latex}I backtest daily value-at-risk (VaR) forecasts from historical simulation (HS), EWMA and GARCH around four stress episodes. The type of crisis mattered more than the choice of model. In the Covid-19 crash the portfolio's volatility was `{python} v.ep.covid.ratio` times its level of the year before, and HS was breached on `{python} v.ep.covid.during.hs1` of `{python} v.ep.covid.during.n` days at the 1% level, against `{python} v.ep.covid.during.exp1` expected and `{python} v.ep.covid.during.garch1` for GARCH. In the Ukraine and Iran-war oil shocks volatility rose at most `{python} v.oil_ratio_max` times and each method had between `{python} v.oil_lo` and `{python} v.oil_hi` violations at 1% per window. HS is right on average but late at the onset of a crash and over-cautious for up to two years after it; GARCH reacts within days but its normal tails are too thin at 1%. I recommend GARCH for the daily 5% limit and the larger of the HS and GARCH VaR for the 1% capital figure.
+
+`\notepart[\partgap]{Data and positions}`{=latex} The two stocks are those of Assignment 1: Delta Air Lines (DAL), a US airline, and Exxon Mobil (XOM), an oil and gas producer and refiner. I use daily adjusted closing prices from EODHD on the dates when both stocks trade, from `{python} v.first` to `{python} v.last`, which gives $T$ = `{python} v.T` daily returns. The sample extends Assignment 1, which ended on `{python} v.a1_end`, so that the Iran-war episode has an after-period of `{python} v.iran_after` days rather than `{python} v.iran_after_a1`. On the old sample the new download gives the same episode correlations as Assignment 1 (`{python} v.rho_a1`). The position is the portfolio I recommended in Assignment 1, 10% DAL and 90% XOM, with fixed weights and simple returns, $R_{t,\pi}=w'R_t$, because log returns do not add up across assets. VaR is the loss on a position worth 1. DAL alone is a robustness check. The four stress windows are those of Assignment 1. They start on `{python} v.ev_dates`; Congressional Research Service, 2026). The portfolio is less volatile than XOM alone (Table \ref{tab:desc}) but its returns have fat tails, with kurtosis `{python} v.kurt_pi` against `{python} v.normal_kurt` for the normal distribution, which matters for the normal VaR below.
+
+```{python}
+#| output: asis
+rows = [[name, pct(s["mean"]), pct(s["vol"]), num(s["skew"]), num(s["kurt"], 1), pct(s["min"]), pct(s["max"])]
+        for name, s in desc.items()]
+latex_table(["", rf"${ANN}\,\hat\mu$", rf"$\sqrt{{{ANN}}}\,\hat\sigma$", "Skewness", "Kurtosis", "Min", "Max"], rows,
+            "lrrrrrr", "Summary statistics of daily simple returns", "tab:desc", place="H",
+            note=rf"{day(dates[0])} to {day(dates[-1])}, $T$ = {cnt(T)}, in \%; mean and volatility annualised.")
+```
+
+`\notepart[\partgap]{Methods}`{=latex} A VaR forecast for day $t$ uses only returns up to day $t-1$. All three methods use an estimation window of the last $W_E$ = `{python} v.W_E` returns, the window of the Chapter 8 slides and the minimum they give for GARCH (Daníelsson, 2011). The testing window is the remaining $W_T$ = `{python} v.W_T` days, from `{python} v.test_start`. *HS:* $\mathrm{VaR}_t(p)$ is minus the $k$-th smallest of the last $W_E$ returns, $k=\lceil W_E\,p\rceil$ (`{python} v.k_main` at $p$ = 1%). *EWMA:* $\hat\sigma^2_t=\lambda\hat\sigma^2_{t-1}+(1-\lambda)R^2_{t-1,\pi}$ with $\lambda$ = `{python} v.lam` (J.P. Morgan/Reuters, 1996), started from the mean squared return of the first `{python} v.init` days, long before testing begins. *GARCH(1,1):* $\hat\sigma^2_t=\omega+\alpha R^2_{t-1,\pi}+\beta\hat\sigma^2_{t-1}$ with normal errors and zero mean, re-estimated with `arch_model` before every forecast on the last $W_E$ returns; `{python} v.n_fail` of the `{python} v.n_fits` fits failed to converge. EWMA and GARCH give $\mathrm{VaR}_t(p)=-\hat\sigma_t\Phi^{-1}(p)$.
+
+I use $p$ = 1% and 5%. A violation ($\eta_t$ = 1) is a day on which the loss exceeds VaR, $R_{t,\pi}<-\mathrm{VaR}_t(p)$. $\upsilon$ counts violations and the violation ratio $VR=\upsilon/(pW_T)$ is 1 for a correct model. Over the full testing window I report the Kupiec (1995) unconditional coverage test and the Christoffersen (1998) independence test, both $\chi^2(1)$ as in the slides. Each episode has three periods: *before*, the `{python} v.period` trading days before its start; *during*, the Assignment 1 window; and *after*, the `{python} v.period` days after its end (`{python} v.iran_after` for the Iran war). These periods are short: at 1% the `{python} v.n_short`-day Covid-19 window expects `{python} v.exp_short` violations, too few for the asymptotic tests. Within periods I therefore report the exact binomial probability of a count at least as far from $pW_T$ as the one observed, and call a result "insufficient evidence" when it exceeds `{python} v.sig`%. With data from April 2007 and $W_E$ = `{python} v.W_E`, only the GFC after-period can be tested. A side test with $W_E$ = `{python} v.w_gfc`, the slides' minimum for HS at 1%, covers the GFC itself for HS and EWMA (GARCH needs at least 500 days). The code uses numpy, pandas, matplotlib, scipy.stats (`norm`, `chi2`, `binom`), arch (`arch_model`) and eodhd.
+
+`\notepart[\partgap]{Results}`{=latex} Over the full testing window (Table \ref{tab:full}) HS has about the right number of 1% violations (`{python} v.full.hs1.u` against `{python} v.full.hs1.exp`; Kupiec $p$ = `{python} v.full.hs1.p_uc`), but they cluster: the independence test rejects ($p$ `{python} v.full.hs1.p_ind`). EWMA and GARCH have too many violations at 1% (`{python} v.full.ewma1.u` and `{python} v.full.garch1.u`) but about the right number at 5% (`{python} v.full.ewma5.u` and `{python} v.full.garch5.u` against `{python} v.full.garch5.exp`). As a sanity check, HS is breached on `{python} v.calm1`% of the days outside the four episodes at 1% and `{python} v.calm5`% at 5%. Figure \ref{fig-full} shows how differently HS and GARCH move around the episodes.
+
+```{python}
+#| output: asis
+rows = []
+for m in METHODS + ("Max",):
+    for p in P_LEVELS:
+        s = bt[("Full", "all", m, p)]
+        rows.append([("Max(HS, GARCH)" if m == "Max" else m) if p == P_LEVELS[0] else "", f"{100 * p:.0f}\\%",
+                     cnt(s["u"]), num(s["exp"], 1), num(s["VR"]), pval(s["p_uc"]), pval(s["p_ind"]),
+                     pct(s["avg_var"], 2), pct(s["excess"], 2)])
+latex_table(["Method", "$p$", r"$\upsilon$", "$pW_T$", "$VR$", "Kupiec $p$", "Indep. $p$", "Avg VaR", "Excess"], rows,
+            "llrrrrrrr",
+            "Backtest over the full testing window", "tab:full", place="H",
+            note=rf"{day(dates[W_E])} to {day(dates[-1])}, $W_T$ = {cnt(T - W_E)} days, $W_E$ = {W_E}. Avg VaR: average "
+                 r"VaR (\%). Excess: average loss beyond VaR on violation days (\%). Max(HS, GARCH): the larger of the "
+                 r"two forecasts each day (Recommendation).")
+```
+
+*Market-wide crises.* In the Covid-19 window (Table \ref{tab:episodes}) HS was breached `{python} v.ep.covid.during.hs1` times in `{python} v.ep.covid.during.n` days at 1%, against `{python} v.ep.covid.during.exp1` expected (binomial probability `{python} v.ep.covid.during.pb_hs1`), and `{python} v.onset_hs` of these came in the first `{python} v.onset_days` days. EWMA and GARCH were breached `{python} v.cov_eg`. The average loss beyond VaR on violation days was `{python} v.ep.covid.during.exc_hs`% for HS against `{python} v.ep.covid.during.exc_garch`% for GARCH. The side test with $W_E$ = `{python} v.w_gfc` shows the same at the start of the GFC: at 5% HS had `{python} v.gfc300.hs5` violations against `{python} v.gfc300.exp5` expected (probability `{python} v.gfc300.pb_hs5`) and EWMA `{python} v.gfc300.ewma5`; at 1% the counts were `{python} v.gfc300.hs1` and `{python} v.gfc300.ewma1` against `{python} v.gfc300.exp1`.
+
+*After a crash.* HS then over-protects. In the `{python} v.ep.gfc.after.n` days after the GFC, HS had `{python} v.ep.gfc.after.hs1` violations at 1% and `{python} v.ep.gfc.after.hs5` at 5%, against `{python} v.ep.gfc.after.exp1` and `{python} v.ep.gfc.after.exp5` expected, while its average 1% VaR was `{python} v.ep.gfc.after.avg_hs`% against `{python} v.ep.gfc.after.avg_garch`% for GARCH. The Covid-19 crash stayed in the HS window into 2022: in the year before the invasion of Ukraine, HS had `{python} v.ep.ukraine.before.hs5` violations at 5% against `{python} v.ep.ukraine.before.exp5` expected, and an average 1% VaR of `{python} v.ep.ukraine.before.avg_hs`% against `{python} v.ep.ukraine.before.avg_garch`% for GARCH (Figure \ref{fig-zoom}).
+
+```{python}
+#| output: asis
+LABEL_SIDE = {"GFC": "left", "Covid-19": "right", "Ukraine": "left", "Iran war": "right"}   # labels must not touch
+fig, ax = plt.subplots(figsize=(FIG_W, 2.35))
+ax.plot(dates, 100 * r, color="0.6", linewidth=0.5, label="$R_{t,\\pi}$")
+for m in ("HS", "GARCH"):
+    ax.plot(dates, -100 * fc[(m, FIG_P)], color=COLOURS[m], linewidth=1.1, label=f"{m} VaR")
+for i, (name, (start, end, _)) in enumerate(EPISODES.items()):
+    ax.axvspan(pd.Timestamp(start), pd.Timestamp(end), color="0.85", alpha=0.7, linewidth=0,
+               label="stress window" if i == 0 else None)
+    ax.text(pd.Timestamp(start), 9, name, fontsize=8, ha=LABEL_SIDE[name], va="bottom")
+ax.set_ylim(-20, 13)
+ax.set_ylabel("%")
+years = range(2008, dates[-1].year + 1, 2)
+ax.set_xticks([pd.Timestamp(year=yr, month=1, day=1) for yr in years])
+ax.set_xticklabels([str(yr) for yr in years])
+ax.legend(loc="lower left", ncol=4, frameon=False, borderaxespad=0.1)
+fig.tight_layout()
+show_figure(fig, "fig-full", rf"Daily returns and {100 * FIG_P:.0f}\% VaR of the 10/90 portfolio",
+            r"The lines show minus the VaR, so a return $R_{t,\pi}$ below a line is a violation. Grey bands: the four "
+            r"stress windows of Assignment 1. EWMA (not shown) is close to GARCH.", place="H")
+```
+
+```{python}
+#| output: asis
+def cell(e, per, m, p, src):
+    s = src[(e, per, m, p)]
+    return rf"\textbf{{{s['u']}}}" if s["p_bin"] < SIG else str(s["u"])
+
+SEP = r"!{\color{black!30}\vrule width 0.4pt}"         # thin grey rule between the 1% and 5% columns
+SHADE = r"\rowcolor{black!6}"                          # light grey: the crisis ("during") rows
+EXP = r"r<{\hspace{9pt}}"                                # expected count, right-aligned; the extra space is inside the cell so the shading covers it
+GAP = r"\addlinespace[4pt]"                             # space before each episode block
+
+def grey(x):
+    """Expected counts in grey: the benchmark, not the result."""
+    return rf"\textcolor{{black!55}}{{{x}}}"
+
+rows = []
+for i, (e, (_, _, kind)) in enumerate(EPISODES.items()):
+    if i:
+        rows.append(GAP)
+    rows.append([rf"\multicolumn{{8}}{{l{SEP}}}{{\textit{{{e}}} ({kind})}}", "", "", "", ""])
+    for per in PERIODS:
+        s = bt[(e, per, "HS", 0.01)]
+        if s["W_T"] == 0:
+            continue
+        rows.append([(SHADE if per == "during" else "") + r"\quad " + per, str(s["W_T"]),
+                     pct(ann_vol(r[masks[(e, per)]]), 0), num(corr[(e, per)]),
+                     grey(num(s["exp"], 1)), *[cell(e, per, m, 0.01, bt) for m in METHODS],
+                     grey(num(bt[(e, per, "HS", 0.05)]["exp"], 1)), *[cell(e, per, m, 0.05, bt) for m in METHODS]])
+top = rf"\multicolumn{{4}}{{c}}{{}} & \multicolumn{{4}}{{c{SEP}}}{{$p$ = 1\%}} & \multicolumn{{4}}{{c}}{{$p$ = 5\%}} \\ \cmidrule(lr){{5-8}}\cmidrule(lr){{9-12}}"
+latex_table(["Period", "$W_T$", r"$\hat\sigma$", r"$\hat\rho$", "$pW_T$", *METHODS, "$pW_T$", *METHODS], rows,
+            "lrcr" + EXP + "ccc" + SEP + EXP + "ccc",
+            r"Violations $\upsilon$ of the 10/90 portfolio by episode and period", "tab:episodes", top,
+            stretch=1.15, colsep="3.5pt", place="H",
+            note=rf"$W_E$ = {W_E}. $\hat\sigma$: annualised volatility (\%). $\hat\rho$: DAL/XOM correlation. Grey: "
+                 rf"expected count $pW_T$. Shaded: the stress window. Bold: exact binomial probability below "
+                 rf"{100 * SIG:.0f}\%.")
+```
+
+*Oil shocks.* The portfolio's volatility barely moved in the Ukraine and Iran-war windows (`{python} v.ep.ukraine.ratio` and `{python} v.ep.iran.ratio` times the year before, against `{python} v.ep.gfc.ratio` and `{python} v.ep.covid.ratio` in the GFC and Covid-19), and every method had between `{python} v.oil_lo` and `{python} v.oil_hi` violations at 1% in each window. Most of these counts are insufficient evidence. The exceptions are GARCH in the Iran war at 1% (`{python} v.ep.iran.during.garch1` against `{python} v.ep.iran.during.exp1`, probability `{python} v.ep.iran.during.pb_garch1`), with a small average loss beyond VaR (`{python} v.ep.iran.during.exc_garch`%), and HS in Ukraine at 5% (`{python} v.ep.ukraine.during.hs5` against `{python} v.ep.ukraine.during.exp5`).
+
+*Sensitivity.* These patterns do not hinge on one parameter. With HS windows of `{python} v.w_lo` and `{python} v.w_hi` days the Covid-19 count at 1% is `{python} v.sens_cov[300]` and `{python} v.sens_cov[1000]`, and the over-protection after a crash reappears (`{python} v.sens_gfc_after_300` violations at 1% after the GFC with `{python} v.w_lo` days, `{python} v.sens_ukr_before_1000` before Ukraine with `{python} v.w_hi`). The longer window is also slow on the way down: after Covid-19 volatility stayed high and HS with `{python} v.w_hi` days had `{python} v.sens_cov_after_1000_5` violations at 5% against `{python} v.exp_cov_after_5`. Re-estimating GARCH every `{python} v.refit` days gives `{python} v.g20_1` rather than `{python} v.full.garch1.u` violations at 1%. For DAL alone, HS was breached `{python} v.dal.cov_hs1` times in the Covid-19 window against `{python} v.dal.cov_garch1` for GARCH, and `{python} v.dal.gfc_hs1` times at 1% after the GFC.
+
+```{python}
+#| output: asis
+fig, axes = plt.subplots(2, 2, figsize=(FIG_W, 3.7), sharey=True)
+for ax, (name, (start, end, kind)) in zip(axes.flat, EPISODES.items()):
+    i0 = int(np.searchsorted(dates, pd.Timestamp(start)))
+    i1 = int(np.searchsorted(dates, pd.Timestamp(end), side="right"))
+    sl = slice(max(i0 - ZOOM_BEFORE, 0), min(i1 + PERIOD_DAYS, T))
+    ax.plot(dates[sl], 100 * r[sl], color="0.6", linewidth=0.6)
+    for m, marker in (("HS", "o"), ("GARCH", "x")):
+        var = fc[(m, FIG_P)][sl]
+        ax.plot(dates[sl], -100 * var, color=COLOURS[m], linewidth=1.1, label=f"{m} VaR")
+        hit = r[sl] < -var
+        ax.scatter(dates[sl][hit], 100 * r[sl][hit], color=COLOURS[m], marker=marker, s=16, linewidths=1.0, zorder=3,
+                   label=f"{m} violation")
+    ax.axvspan(pd.Timestamp(start), pd.Timestamp(end), color="0.85", alpha=0.7, linewidth=0, label="stress window")
+    ax.set_title(f"{name} ({kind})", loc="left")
+    ax.set_ylim(-17, 10)
+    ticks = pd.date_range(dates[sl][0], dates[sl][-1], freq="6MS")
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([f"{t:%b %y}" for t in ticks])
+for ax in axes[:, 0]:
+    ax.set_ylabel("%")
+fig.tight_layout(rect=(0, 0, 1, 0.94))
+fig.legend(*axes[0, 1].get_legend_handles_labels(), loc="upper center", ncol=5, frameon=False, borderaxespad=0.1,
+           handlelength=1.4, columnspacing=1.2)
+show_figure(fig, "fig-zoom", rf"Returns, {100 * FIG_P:.0f}\% VaR and violations around each stress episode",
+            rf"Each panel runs from {ZOOM_BEFORE} days before the episode to {PERIOD_DAYS} days after it, and the grey "
+            rf"band is the stress window. Dots and crosses mark the days on which the loss exceeded the HS and the GARCH "
+            rf"VaR. In the GFC panel the lines start on {day(dates[W_E])}, the first day with $W_E$ = {W_E} past returns, "
+            rf"because the data begin in {prices.index[0]:%B %Y}.", place="H")
+```
+
+`\notepart[\partgap]{Analysis}`{=latex} HS gives the same weight to every day of its window. Its 1% VaR is the `{python} v.k_main`th worst of `{python} v.W_E` returns, so it barely moves until several crash days have entered the window, and each crash day then stays in it for `{python} v.W_E` trading days, two years. That explains both the late reaction and the long over-protection. EWMA and GARCH weight recent squared returns heavily (with $\lambda$ = `{python} v.lam`, a day's weight halves in `{python} v.half` days), so they react within days and forget within weeks. Their weakness is the normal distribution: with a kurtosis of `{python} v.kurt_pi`, large losses are more frequent than the normal allows, so in calm periods the normal 1% VaR is too low (in the year before Covid-19, EWMA and GARCH had `{python} v.ep.covid.before.ewma1` and `{python} v.ep.covid.before.garch1` violations against `{python} v.ep.covid.before.exp1`).
+
+The type of crisis decides which weakness matters. In a market-wide crisis both stocks fall together: the DAL/XOM correlation was `{python} v.ep.gfc.rho` in the GFC and `{python} v.ep.covid.rho` in Covid-19, so the diversification of the 10/90 portfolio disappears just as volatility jumps (from `{python} v.ep.covid.vol_before`% to `{python} v.ep.covid.vol_during`% a year in Covid-19), and the slow method is caught out. In an oil shock XOM gains from higher oil prices while DAL loses (correlations `{python} v.ep.ukraine.rho` and `{python} v.ep.iran.rho`), so the portfolio's risk hardly changes and every method copes. For this portfolio, model failure is a market-crash risk, not an oil risk, which matches the Assignment 1 finding that the hedge works in oil shocks only.
+
+```{=latex}
+\begin{tcolorbox}[colback=black!4, colframe=black!35, boxrule=0.4pt, arc=0pt, left=5pt, right=5pt, top=3pt, bottom=3pt]
+```
+
+`\notepart{Recommendation}`{=latex} For the risk manager of a fund holding the 10/90 portfolio, who must choose the model behind its daily loss limit and its capital buffer, I recommend four rules.
+
+(i) **Set the daily 5% limit with GARCH, re-estimated every day.** Its 5% count is close to expected over the full sample (`{python} v.full.garch5.u` against `{python} v.full.garch5.exp`), and in the Covid-19 window it was breached `{python} v.ep.covid.during.garch5` times against `{python} v.ep.covid.during.hs5` for HS.
+
+(ii) **Set the 1% capital figure at the larger of the HS and GARCH VaR.** Over the full sample this rule had `{python} v.full.max1.u` violations against `{python} v.full.max1.exp` expected ($VR$ = `{python} v.full.max1.VR`, so it errs on the safe side), and `{python} v.ep.covid.during.max1` in the Covid-19 window against `{python} v.ep.covid.during.hs1` for HS, for an average VaR only `{python} v.max_cost`% above HS alone (`{python} v.max_vs_garch`% above GARCH). It behaves the same on data it was not designed on: $VR$ = `{python} v.max_half[0]` and `{python} v.max_half[1]` in the two halves of the testing window, where HS alone has `{python} v.hs_half[0]` and `{python} v.hs_half[1]`, and `{python} v.max_dal` for DAL alone.
+
+(iii) **Budget for a capital figure that stays high for up to two years after a crash**, because it inherits the HS window, rather than dropping the rule when markets calm.
+
+(iv) **Treat a rise of the `{python} v.corr_win`-day DAL/XOM correlation above zero together with a volatility spike as the sign of a market-wide crisis**, the type in which slow methods failed, and review limits daily until it passes. The onset correlation was `{python} v.ep.covid.rho_onset` in Covid-19 against `{python} v.ep.ukraine.rho_onset` in Ukraine. Oil shocks with a falling correlation did not require any change of model.
+
+```{=latex}
+\end{tcolorbox}
+```
+
+`\notepart[\partgap]{Limits}`{=latex} (i) Four episodes, two of each type, are a small sample. (ii) The periods are short, so most single-period counts are insufficient evidence. (iii) The Max(HS, GARCH) rule and daily GARCH re-estimation were chosen after seeing that HS and GARCH fail in different regimes and after comparing both GARCH versions, so their record is in-sample. (iv) Only HS and normal models are tested; a fat-tailed GARCH might fix the 1% excess. (v) The GFC is tested only with $W_E$ = `{python} v.w_gfc`, for HS and EWMA.
+
+```{python}
+#| output: asis
+refs = sorted(f'{a} ({yr}), "{title}", {where}' for a, yr, title, where in REFERENCES)
+print("`\\notepart[\\partgap]{References}`{=latex} " + "; ".join(refs) + ".")
+```
